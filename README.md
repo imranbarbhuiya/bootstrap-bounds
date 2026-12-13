@@ -54,6 +54,11 @@ print(result["hits"])   # {'lower': 2}
 print(result["flags"])  # ['lower_pileup']
 ```
 
+- Use a comma-separated file with unique, nonempty column names and the
+  same number of fields in every row. Use a decimal point for fractions.
+  Integer inputs keep their exact values for boundary comparisons. Other
+  values use Python floating-point precision. The Python API accepts
+  one-dimensional NumPy integer and floating-point arrays.
 - Supply at least two finite estimates and at least one finite bound.
   The absolute tolerance is in parameter units and defaults to zero.
   Choose it using the numerical precision of the fit. Values outside the
@@ -63,8 +68,9 @@ print(result["flags"])  # ['lower_pileup']
   adjustable screening rule with no statistical significance attached.
   Identical values also trigger `constant_estimates`, even in the interior.
 - The reported SD uses the sample denominator n − 1. Warnings are data
-  in the output. Invalid input exits with status 2. Run with `--help`
-  for the command options.
+  in the output. Invalid input exits with status 2. If an input or the
+  sample SD falls outside floating-point range, rescale the estimates,
+  bounds and tolerance together. Run with `--help` for the command options.
 
 ## Interpreting a warning
 

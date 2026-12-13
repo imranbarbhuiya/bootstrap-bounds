@@ -6,7 +6,50 @@ import json
 import math
 import random
 import statistics
+from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
+from numbers import Integral, Real
 from pathlib import Path
+
+
+def number(value):
+    """Convert real scalars to JSON-safe Python numbers without rounding integers."""
+    if not isinstance(value, Real):
+        raise ValueError("expected a real number")
+    try:
+        result = int(value) if isinstance(value, Integral) else float(value)
+        if math.isfinite(result) and (result != 0 or value == 0):
+            return result
+    except OverflowError:
+        pass
+    raise ValueError("expected a finite number in floating-point range")
+
+
+def parse_number(text):
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        raise ValueError("expected a number") from None
+    if not value.is_finite() or (value and value.adjusted() > 308):
+        raise ValueError("expected a finite number in floating-point range")
+    if value == value.to_integral_value():
+        return number(int(value))
+    result = number(float(value))
+    if result == 0:
+        raise ValueError("number too small to represent")
+    return result
+
+
+def sample_sd(values):
+    # Squaring even representable deviations can underflow or overflow.
+    # Keep the variance exact until the square root, including on Python 3.9.
+    variance = statistics.variance(Fraction(v) for v in values)
+    with localcontext() as context:
+        context.prec = 40
+        sd = float((Decimal(variance.numerator) / Decimal(variance.denominator)).sqrt())
+    if not math.isfinite(sd) or (sd == 0 and variance):
+        raise ValueError("sample SD outside floating-point range, rescale the estimates")
+    return sd
 
 
 def diagnose(estimates, *, lower=None, upper=None, atol=0.0, threshold=0.5):
@@ -17,37 +60,48 @@ def diagnose(estimates, *, lower=None, upper=None, atol=0.0, threshold=0.5):
     """
     if lower is None and upper is None:
         raise ValueError("supply a lower bound, an upper bound, or both")
-    if any(b is not None and not math.isfinite(b) for b in (lower, upper)):
-        raise ValueError("bounds must be finite")
-    if not math.isfinite(atol) or atol < 0:
+    lower = None if lower is None else number(lower)
+    upper = None if upper is None else number(upper)
+    atol, threshold = number(atol), number(threshold)
+    if atol < 0:
         raise ValueError("atol must be finite and nonnegative")
     if not 0 < threshold <= 1:
         raise ValueError("threshold must be in (0, 1]")
-    if lower is not None and upper is not None and lower + atol >= upper - atol:
+
+    # Adding even 0.0 to a large integer can change which values count as hits.
+    tolerance = Fraction(atol)
+    if lower is not None:
+        low_start, low_end = Fraction(lower) - tolerance, Fraction(lower) + tolerance
+    if upper is not None:
+        high_start, high_end = Fraction(upper) - tolerance, Fraction(upper) + tolerance
+    if lower is not None and upper is not None and low_end >= high_start:
         raise ValueError("bounds must be ordered with non-overlapping tolerance bands")
 
-    values = list(estimates)
-    if len(values) < 2:
-        raise ValueError("supply at least two estimates")
-    for i, value in enumerate(values, start=1):
-        if not math.isfinite(value):
-            raise ValueError(f"estimate {i} is nonfinite")
-        if ((lower is not None and value < lower - atol) or
-                (upper is not None and value > upper + atol)):
+    values = []
+    for i, raw in enumerate(estimates, start=1):
+        try:
+            value = number(raw)
+        except ValueError as exc:
+            raise ValueError(f"estimate {i}: {exc}") from None
+        if ((lower is not None and value < low_start) or
+                (upper is not None and value > high_end)):
             raise ValueError(f"estimate {i} is outside the supplied bounds")
+        values.append(value)
 
     n = len(values)
+    if n < 2:
+        raise ValueError("supply at least two estimates")
     hits = {}
     if lower is not None:
-        hits["lower"] = sum(v <= lower + atol for v in values)
+        hits["lower"] = sum(v <= low_end for v in values)
     if upper is not None:
-        hits["upper"] = sum(v >= upper - atol for v in values)
+        hits["upper"] = sum(v >= high_start for v in values)
     flags = [side + "_pileup" for side, count in hits.items() if count / n >= threshold]
     if min(values) == max(values):
         flags.append("constant_estimates")
     return {
         "n": n, "lower": lower, "upper": upper, "atol": atol, "threshold": threshold,
-        "mean": statistics.mean(values), "sample_sd": statistics.stdev(values),
+        "mean": statistics.mean(values), "sample_sd": sample_sd(values),
         "hits": hits, "flags": flags,
     }
 
@@ -66,24 +120,33 @@ def demo():
 
 def read_estimates(path, column):
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        if not reader.fieldnames or reader.fieldnames.count(column) != 1:
-            raise ValueError(f"expected exactly one column named {column!r}")
-        for row in reader:
-            try:
-                yield float(row[column])
-            except (TypeError, ValueError):
-                raise ValueError(f"invalid {column!r} at CSV line {reader.line_num}") from None
+        reader = csv.reader(stream, strict=True)
+        try:
+            header = next(reader, [])
+            if any(not name.strip() for name in header) or len(set(header)) != len(header):
+                raise ValueError("CSV header names must be nonempty and unique")
+            if column not in header:
+                raise ValueError(f"expected a column named {column!r}")
+            index = header.index(column)
+            for cells in reader:
+                if len(cells) != len(header):
+                    raise ValueError(f"expected {len(header)} fields at CSV line {reader.line_num}")
+                try:
+                    yield parse_number(cells[index])
+                except ValueError as exc:
+                    raise ValueError(f"invalid {column!r} at CSV line {reader.line_num}: {exc}") from None
+        except csv.Error as exc:
+            raise ValueError(f"invalid CSV at line {reader.line_num}: {exc}") from None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", nargs="?", type=Path, help="omit to run the synthetic demo")
     parser.add_argument("--column", help="CSV column of fitted estimates (default: estimate)")
-    parser.add_argument("--lower", type=float, help="lower fit bound")
-    parser.add_argument("--upper", type=float, help="upper fit bound")
-    parser.add_argument("--atol", type=float, help="absolute tolerance (default: 0)")
-    parser.add_argument("--threshold", type=float, help="warning fraction (default: 0.5)")
+    parser.add_argument("--lower", type=parse_number, help="lower fit bound")
+    parser.add_argument("--upper", type=parse_number, help="upper fit bound")
+    parser.add_argument("--atol", type=parse_number, help="absolute tolerance (default: 0)")
+    parser.add_argument("--threshold", type=parse_number, help="warning fraction (default: 0.5)")
     parser.add_argument("--json", action="store_true", help="write machine-readable results")
     args = parser.parse_args()
     options = {k: getattr(args, k) for k in ("lower", "upper", "atol", "threshold")
